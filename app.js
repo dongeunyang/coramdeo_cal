@@ -2,6 +2,15 @@
 'use strict';
 const params = new URLSearchParams(location.search);
 const PREVIEW = params.get('preview') === '1';
+const DIAG = params.get('diag') === '1' || params.get('authfix') === '1';
+// Opt-in only. Keep the default Firebase Auth behavior for all other browsers.
+const AUTHFIX_KEY = 'coram-advent-auth-local-optin-v1';
+const AUTHFIX_REQUEST = params.get('authfix') === '1';
+let authFixSaved = false;
+try { authFixSaved = localStorage.getItem(AUTHFIX_KEY) === '1'; } catch {}
+const AUTHFIX = AUTHFIX_REQUEST || authFixSaved;
+let authFixResult = AUTHFIX ? '확인 중' : '기존 기본 방식';
+const diagnostic = {authReady:false, restoredUid:null, newSignIn:false, profile:'미확인', profileFromCache:null, entriesFromCache:null, error:null};
 const TEST_MODE = !PREVIEW && params.get('test') === '1';
 const PRIVATE_ROOT = TEST_MODE ? 'testPrivateEntries' : 'privateEntries';
 const STORY_ROOT = TEST_MODE ? 'testPublicStories' : 'publicStories';
@@ -89,17 +98,84 @@ function updateAccountUI(){
  const note=' 이름만 등록한 경우 같은 브라우저에서 기록이 유지되지만, 기기를 바꾸거나 브라우저 데이터를 지우면 복구되지 않을 수 있어요. 이름은 본인 확인 수단이 아니에요.';
  panel.innerHTML=(TEST_MODE?'<b>🧪 Firebase 실전 테스트</b> · 행사 데이터와 분리해 저장해요. ':'')+intro+privacy+note;
 }
+// Read-only diagnostic display: enabled only by ?diag=1. No extra database or auth writes.
+function renderDiagnostic(){
+ if(!DIAG)return;
+ try{
+  let panel=$('authDiagnostic');
+  if(!panel){
+   panel=document.createElement('pre');panel.id='authDiagnostic';
+   panel.style.cssText='white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;background:#fff7e7;color:#302e34;border:1px solid #d7be90;border-radius:12px;padding:14px;margin:0 0 14px;font:12px/1.7 monospace;';
+   $('identityPanel').before(panel);
+  }
+  panel.textContent=[
+   '인증 진단 · AUTHFIX-1',
+   '인증 저장 테스트: '+authFixResult,
+   '접속 주소: '+location.origin+location.pathname,
+   '모드: '+(DEMO?'미리보기/체험':TEST_MODE?'테스트':'실제 행사'),
+   '인증 복원 완료: '+(diagnostic.authReady?'예':'아니오'),
+   '복원된 UID: '+(diagnostic.authReady?(diagnostic.restoredUid||'없음'):'확인 중'),
+   '이번 접속에서 익명 로그인 호출: '+(diagnostic.newSignIn?'예':'아니오'),
+   '현재 UID: '+(auth?.currentUser?.uid||'없음'),
+   '인증 유형: '+(auth?.currentUser?(auth.currentUser.isAnonymous?'익명':'일반 계정'):'없음'),
+   '이름 프로필 조회: '+diagnostic.profile,
+   '참여 기록 조회 성공: '+(serverReady?'예':'아니오'),
+   '불러온 참여 기록: '+Object.keys(state).length+'개',
+   '프로필 조회 출처: '+(diagnostic.profileFromCache===null?'미확인':diagnostic.profileFromCache?'캐시':'서버'),
+   '기록 조회 출처: '+(diagnostic.entriesFromCache===null?'미확인':diagnostic.entriesFromCache?'캐시':'서버'),
+   '연결 상태: '+($('connectionState')?.textContent||'미확인'),
+   '오류 코드: '+(diagnostic.error||'없음'),
+   '※ UID는 공개 게시하지 말고 담당자에게만 전달하세요.'
+  ].join('\n');
+ }catch(e){console.warn('Diagnostic display:',e);}
+}
 async function initDatabase(){
  if(DEMO){setStatus(PREVIEW?'미리보기 · 데이터는 이 브라우저에만 저장됩니다':'체험 모드 · Firebase 정보가 필요합니다','demo');updateAccountUI();updateUI();return;}
  try{
   const [a,b,c]=await Promise.all([import(SDK+'firebase-app.js'),import(SDK+'firebase-auth.js'),import(SDK+'firebase-firestore.js')]);
   fb={...c};authAPI=b;
-  const app=a.initializeApp(config);auth=b.getAuth(app);db=c.getFirestore(app);
+  const app=a.initializeApp(config);
+  // After an opt-in migration, prefer localStorage on subsequent visits.
+  // Retain IndexedDB/session fallback and Google popup support.
+  auth=authFixSaved ? b.initializeAuth(app, {
+   persistence:[b.browserLocalPersistence,b.indexedDBLocalPersistence,b.browserSessionPersistence],
+   popupRedirectResolver:b.browserPopupRedirectResolver
+  }) : b.getAuth(app);
+  db=c.getFirestore(app);
   await auth.authStateReady();
+  if(DIAG){diagnostic.authReady=true;diagnostic.restoredUid=auth.currentUser?.uid||null;}
+  if(AUTHFIX){
+   const restoredUid=auth.currentUser?.uid||null;
+   // Without a restored user there is no existing session to migrate.
+   if(!restoredUid){
+    authFixResult='기존 인증 복원 실패 (신규 UID 자동 발급 중단)';
+    throw new Error('기존 인증이 복원되지 않았습니다. 진단 화면을 확인해 주세요.');
+   }
+   try{
+    // Restore first, then migrate the existing session without signing out.
+    await b.setPersistence(auth,b.browserLocalPersistence);
+    if(restoredUid && auth.currentUser?.uid!==restoredUid){
+     throw new Error('기존 UID가 변경되었습니다. 자동 인증을 중단합니다.');
+    }
+    localStorage.setItem(AUTHFIX_KEY,'1');
+    authFixResult='localStorage 영구 저장 설정 완료';
+   }catch(e){
+    authFixResult='설정 실패: '+(e.code||e.message||'unknown');
+    console.warn('Auth persistence test failed',e);
+    if(restoredUid && auth.currentUser?.uid!==restoredUid) throw e;
+   }
+   // Do not silently create a replacement account in the opt-in test.
+   if(!auth.currentUser){
+    authFixResult+=' · 기존 인증 복원 실패 (신규 UID 자동 발급 중단)';
+    throw new Error('기존 인증이 복원되지 않았습니다. 진단 화면을 확인해 주세요.');
+   }
+  }
+  if(DIAG)diagnostic.newSignIn=!auth.currentUser;
   if(!auth.currentUser) await b.signInAnonymously(auth);
   user=auth.currentUser;
   await loadAccount();updateAccountUI();updateUI();
- }catch(err){serverReady=false;setStatus('Firebase 연결 실패 · 익명 인증 및 설정을 확인해 주세요','error');updateAccountUI();showToast('연결 실패: '+(err.message||'알 수 없는 오류'));console.error(err);}
+ }catch(err){if(DIAG)diagnostic.error=err.code||err.name||'unknown';serverReady=false;setStatus('Firebase 연결 실패 · 익명 인증 및 설정을 확인해 주세요','error');updateAccountUI();showToast('연결 실패: '+(err.message||'알 수 없는 오류'));console.error(err);}
+ finally{renderDiagnostic();}
 }
 async function googleLogin(){
  if(!authAPI||!auth||DEMO)return;
@@ -126,8 +202,10 @@ async function signOutAccount(){
 async function loadAccount(){
  if(!user){serverReady=false;setStatus('Firebase 인증 중…');updateAccountUI();return;}
  activeProfile=null;serverReady=false;adminEnabled=false;testEnabled=false;state={};
+ if(DIAG){diagnostic.profile='미확인';diagnostic.profileFromCache=null;diagnostic.entriesFromCache=null;diagnostic.error=null;}
  try{
   const prof=await fb.getDoc(fb.doc(db,'profiles',user.uid));if(prof.exists())activeProfile=prof.data();
+  if(DIAG){diagnostic.profile=prof.exists()?'있음':'없음';diagnostic.profileFromCache=prof.metadata.fromCache;}
   if(hasGoogleLogin()){
    const adminRef=await fb.getDoc(fb.doc(db,'admins',user.uid));
    adminEnabled=adminRef.exists()&&adminRef.data().enabled===true;
@@ -140,11 +218,12 @@ async function loadAccount(){
   if(!activeProfile){setStatus('이름 등록 후 시작할 수 있어요','demo');updateAccountUI();updateUI();showProfileForm();return;}
   await loadMyEntries();serverReady=true;
   setStatus((TEST_MODE?'🧪 Firebase 테스트 연결됨 · ':'Firebase 연결됨 · ')+activeProfile.name+'님으로 참여 중','online');
- }catch(e){serverReady=false;setStatus('데이터베이스 연결 오류 · 규칙을 확인해 주세요','error');showToast(e.message);console.error(e);}
+ }catch(e){if(DIAG)diagnostic.error=e.code||e.name||'unknown';serverReady=false;setStatus('데이터베이스 연결 오류 · 규칙을 확인해 주세요','error');showToast(e.message);console.error(e);}
  updateAccountUI();updateUI();
 }
 async function loadMyEntries(){
  const snap=await fb.getDocs(fb.collection(db,PRIVATE_ROOT,user.uid,'days'));
+ if(DIAG)diagnostic.entriesFromCache=snap.metadata.fromCache;
  state={};snap.forEach(d=>{const n=Number(d.id);if(n>=1&&n<=24)state[n]=fromServer(d.data());});
 }
 function showProfileForm(){
@@ -222,6 +301,7 @@ function updateUI(){
  else{lead='OUR LITTLE DECEMBER';title='올해의 기록을 다시 펼쳐요';sub='지난 날짜의 이야기를 다시 열어볼 수 있어요.';btn='캘린더 보기 →';handler=scrollCalendar;}
  $('todayBox').innerHTML=`<div class="mini-label">${lead}</div><h2>${escapeHtml(title)}</h2><p>${escapeHtml(sub)}</p><button class="primary" id="todayAction">${escapeHtml(btn)}</button>`;
  $('todayAction').onclick=handler;
+ renderDiagnostic();
 }
 function scrollCalendar(){$('calendar').scrollIntoView({behavior:'smooth',block:'start'});}
 function showDialog(html){$('modalContent').innerHTML=html;if(!dialog.open)dialog.showModal();$('modalClose')?.addEventListener('click',()=>dialog.close());}
